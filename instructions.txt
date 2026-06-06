@@ -1,0 +1,48 @@
+1. 双管线 LangGraph 工作流
+使用 StateGraph 构建统一的图执行引擎，通过条件路由函数 route_after_literature 自动识别用户意图：
+
+管线	    触发条件	                        节点链	                                    耗时
+通用问答	默认	                            文献检索 → 撰稿	                             ~15s
+实验规划	设计实验/实验方案/运行参数等关键词	  文献检索 → 参数提取 → 参数校验 → 实验方案生成	~50s
+
+条件循环机制：参数校验节点 param_validate_node 返回 passed:false 时，route_after_validate 将控制流回退到 param_extract_node 重试（最多 2 次），并将校验反馈注入提取 Agent 的 prompt 中指导改进。重试耗尽后降级输出。
+
+2. CrewAI 五角色 Agent 体系
+每个 Agent 拥有独立的 role / goal / backstory，在 LangGraph 节点内以单 Agent 单 Task 的 Crew 形式执行：
+
+Agent	        职责	                                                                        自研工具	
+文献检索专家	从 FAISS 向量库检索相关文献片段	                                                  SearchKnowledgeBase	
+科学撰稿人	    基于检索结果撰写专业回答，不相关时拒答
+参数提取专家	从文献中提取 10 项实验参数(temperature, density, B-field 等)，输出结构化 JSON	
+参数校验专家	校验参数物理可行性（Lawson 判据、Greenwald 极限、beta 极限）	                   ValidateParamRange	
+实验方案规划师	生成六章实验方案（目标/装置/诊断/步骤/预期/风险）	   	
+
+Agent 间通过 Task 的 context 链传递上下文，撰稿 Agent 同时接收检索结果和用户问题两个输入。
+
+3. 自研工具
+SearchKnowledgeBase：封装 embedding.get_embedding() + vector_store.search(top_k=3)，返回带来源章节和相似度得分的格式化文本。不重复实现任何 embedding 或检索逻辑。
+ValidateParamRange：内置 10 项托卡马克参数范围字典（temperature_keV: 1-50 keV, magnetic_field_T: 0.5-15 T 等），接收 JSON 参数字符串，通过模糊键匹配 + 范围检查逐项验证，返回通过/不通过结论及具体问题列表。
+
+4. CrewAI 导入兼容性
+CrewAI 1.14 在 Windows 下因 %LOCALAPPDATA% 权限问题无法直接导入。通过在 import crewai 前 monkey-patch crewai_core.paths.db_storage_path 和 crewai_core.token_manager.TokenManager._get_secure_storage_path，将存储路径重定向到项目本地目录，零配置化解。
+
+5. SSE 流式输出
+_stream_answer 生成器在每完成一个 Agent 后立即通过 SSE 推送事件：
+
+data: {"type":"status","content":"检索文献中..."}
+data: {"type":"status","content":"撰稿中..."}
+data: {"type":"token","content":"托卡马克（Tokamak）是一种..."}
+data: {"type":"done","content":"..."}
+data: [DONE]
+
+实验管线额外推送参数提取结果和校验结论，前端可分段渲染。
+
+6. API 设计
+端点	方法	说明
+/chat	POST	流式问答（SSE）
+/chat/sync	GET/POST	同步问答（兼容旧客户端）
+请求体：{"question": "什么是托卡马克装置？"}
+响应体（同步）：{"answer": "...", "sources": [...]}
+
+7. 知识库
+基于一篇核聚变等离子体物理仿真综述论文（~9000 字），经过 chunker.py 分块 + embedding.py 向量化（text-embedding-v3, 1024 维）+ FAISS 内积索引，构建 34 条向量的知识库。

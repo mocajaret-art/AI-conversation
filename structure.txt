@@ -1,0 +1,36 @@
+pro/
+├── main.py                       # FastAPI 入口, 挂载路由 + 静态文件
+│
+├── api/
+│   └── chat.py                   # /chat (SSE流式), /chat/sync (同步)
+│
+├── graph/                        # LangGraph 工作流层
+│   ├── state.py                  # RAGState TypedDict 共享状态
+│   ├── nodes.py                  # 5 个图节点, 内嵌 CrewAI Agent
+│   └── workflow.py               # 双管线图构建 + 条件路由 + 入口函数
+│
+├── crew/                         # CrewAI 多智能体层
+│   ├── __init__.py               # crewai_core 存储路径 patch
+│   ├── agents.py                 # 5 个 Agent (角色/目标/背景/工具/LLM)
+│   ├── tasks.py                  # 5 个 Task (描述/期望输出/上下文链)
+│   ├── tools.py                  # SearchKnowledgeBase + ValidateParamRange
+│   └── workflow.py               # 纯 CrewAI 独立测试入口
+│
+├── embedding.py                  # 向量化 text-embedding-v3
+├── vector_store.py               # FAISS 索引 + 内积检索 + 持久化
+├── chunker.py                    # Markdown 文档分块
+├── build.py                      # 一键构建知识库
+│
+├── vector_data/
+│   ├── index.faiss               # FAISS 索引 (34 条向量)
+│   └── metadata.pkl              # 文本 + 来源元数据
+│
+├── base/
+│   └── knowledge_base.md         # 原始知识库 (~9000字核聚变综述)
+│
+├── static/                       # 前端 Vue 3 + Vite
+│   ├── index.html
+│   ├── assets/index.css, index.js
+│   └── _src/ (App.vue, main.js)
+│
+└── tmp_runner.py                 # 快速测试脚本

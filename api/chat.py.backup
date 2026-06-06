@@ -1,0 +1,288 @@
+"""
+RAG 问答接口
+接收用户问题 → 向量检索相关 chunks → 构造 Prompt → 调用通义千问 Chat API → 返回答案
+
+优化版本（v2）：
+  1. top_k: 5 → 3（减少检索量）
+  2. model: qwen-plus → qwen-turbo（轻量模型加速）
+  3. max_tokens: 2000 → 1000（限制输出长度）
+  4. 流式输出（StreamingResponse，提升感知速度）
+  5. LRU 缓存（相同问题直接返回）
+"""
+
+import os
+import hashlib
+import json
+from functools import lru_cache
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+import dashscope
+from dashscope import Generation
+
+from embedding import load_api_key, get_embedding
+from vector_store import VectorStore
+
+router = APIRouter()
+
+# 全局向量存储实例
+vector_store: VectorStore = None
+
+# 系统 Prompt 模板
+SYSTEM_PROMPT = """你是一个核聚变物理领域的专家助手。请基于以下提供的知识库内容回答用户的问题。
+
+要求：
+1. 如果知识库中有相关信息，请基于知识库内容给出准确、详细的回答
+2. 如果知识库中没有足够的信息，请如实告知用户，不要编造信息
+3. 回答时请注明信息来源（知识库中的章节标题）
+4. 使用中文回答，保持专业性和准确性
+
+以下是相关的知识库内容：
+{context}"""
+
+
+class ChatRequest(BaseModel):
+    question: str
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    sources: list = []
+
+
+def init_vector_store():
+    """初始化向量存储（启动时调用）"""
+    global vector_store
+    load_api_key()
+
+    # 确保 dashscope 的 api_key 已设置
+    if not dashscope.api_key:
+        load_api_key()
+
+    store = VectorStore()
+    if store.load():
+        vector_store = store
+        print(f"向量存储已加载，共 {store.count} 条向量")
+        return True
+    else:
+        print("未找到已构建的向量存储，请先运行 build.py 构建知识库")
+        return False
+
+
+def _get_cache_key(question: str) -> str:
+    """生成缓存键"""
+    return hashlib.md5(question.encode("utf-8")).hexdigest()
+
+
+def _retrieve_context(question: str) -> tuple:
+    """
+    向量化问题并检索相关文档（可被缓存）
+    返回 (context_str, sources_list)
+    """
+    query_embedding = get_embedding(question)
+    if query_embedding is None:
+        raise HTTPException(status_code=500, detail="问题向量化失败")
+
+    # 方案一：top_k 从 5 减为 3
+    results = vector_store.search(query_embedding, top_k=3)
+    if not results:
+        raise HTTPException(status_code=500, detail="检索失败")
+
+    context_parts = []
+    sources = []
+    for r in results:
+        context_parts.append(f"【来源：{r['source']}】\n{r['text']}")
+        sources.append({
+            "source": r["source"],
+            "score": round(r["score"], 4),
+        })
+
+    context = "\n\n---\n\n".join(context_parts)
+    return context, sources
+
+
+# 方案五：LRU 缓存检索结果（最多缓存 128 个不同问题）
+@lru_cache(maxsize=128)
+def _cached_retrieve(question: str) -> str:
+    """缓存检索结果，返回 JSON 字符串"""
+    context, sources = _retrieve_context(question)
+    return json.dumps({"context": context, "sources": sources}, ensure_ascii=False)
+
+
+# 用于防止同一问题的重复流式输出
+_streaming_locks = {}
+
+def _stream_answer(question: str):
+    """
+    流式生成回答（同步生成器）
+    逐 token 产出 SSE 格式数据
+    """
+    global vector_store
+
+    # 防止同一问题的并发流式输出
+    lock_key = hashlib.md5(question.encode("utf-8")).hexdigest()
+    if lock_key in _streaming_locks:
+        print(f"  ⚠ 检测到重复请求，跳过: {question[:50]}...")
+        yield f"data: {json.dumps({'type': 'error', 'message': '该问题正在处理中，请勿重复提交'})}\n\n"
+        yield "data: [DONE]\n\n"
+        return
+    _streaming_locks[lock_key] = True
+
+    try:
+        if vector_store is None:
+            yield f"data: {json.dumps({'error': '向量存储未初始化'})}\n\n"
+            yield "data: [DONE]\n\n"
+            return
+
+        # 1. 检索（走缓存）
+        print(f"正在处理问题: {question[:50]}...")
+        cached = _cached_retrieve(question)
+        data = json.loads(cached)
+        context = data["context"]
+        sources = data["sources"]
+
+        # 2. 先发送 sources 信息
+        yield f"data: {json.dumps({'type': 'sources', 'sources': sources})}\n\n"
+
+        # 3. 构造 Prompt
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT.format(context=context)},
+            {"role": "user", "content": question},
+        ]
+
+        # 4. 流式调用通义千问 Chat API
+        print("正在流式调用通义千问 Chat API...")
+        try:
+            responses = Generation.call(
+                model="qwen-turbo",
+                messages=messages,
+                result_format="message",
+                stream=True,
+                temperature=0.7,
+                max_tokens=2500,
+            )
+
+            full_answer = ""
+            for resp in responses:
+                if resp.status_code == 200:
+                    if resp.output.choices:
+                        current = resp.output.choices[0].message.content
+                        if current:
+                            # 通义千问流式返回的是增量文本，直接追加即可
+                            full_answer += current
+                            yield f"data: {json.dumps({'type': 'token', 'content': current})}\n\n"
+                else:
+                    yield f"data: {json.dumps({'type': 'error', 'message': resp.message})}\n\n"
+                    break
+
+            # 发送完成信号
+            yield f"data: {json.dumps({'type': 'done', 'full_answer': full_answer})}\n\n"
+            yield "data: [DONE]\n\n"
+            print("  ✓ 流式回答完成")
+            return
+
+        except Exception as e:
+            print(f"  ✗ 错误: {e}")
+            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+            yield "data: [DONE]\n\n"
+            return
+    finally:
+        # 清理锁
+        _streaming_locks.pop(lock_key, None)
+
+
+@router.get("/chat")
+async def chat_get(question: str = ""):
+    """GET 方式问答（流式输出）"""
+    if not question:
+        return {"answer": "请提供问题参数 ?question=你的问题"}
+
+    return StreamingResponse(
+        _stream_answer(question),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/chat")
+async def chat_post(request: ChatRequest):
+    """POST 方式问答（流式输出）"""
+    return StreamingResponse(
+        _stream_answer(request.question),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/chat/sync")
+async def chat_sync_get(question: str = ""):
+    """非流式版（兼容旧客户端）"""
+    if not question:
+        return {"answer": "请提供问题参数 ?question=你的问题"}
+
+    return _process_question_sync(question)
+
+
+@router.post("/chat/sync", response_model=ChatResponse)
+async def chat_sync_post(request: ChatRequest):
+    """非流式版（兼容旧客户端）"""
+    return _process_question_sync(request.question)
+
+
+def _process_question_sync(question: str) -> dict:
+    """非流式版处理逻辑（保留原接口兼容）"""
+    global vector_store
+
+    if vector_store is None:
+        raise HTTPException(
+            status_code=503,
+            detail="向量存储未初始化，请先运行 build.py 构建知识库"
+        )
+
+    # 检索（走缓存）
+    cached = _cached_retrieve(question)
+    data = json.loads(cached)
+    context = data["context"]
+    sources = data["sources"]
+
+    # 构造 Prompt
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT.format(context=context)},
+        {"role": "user", "content": question},
+    ]
+
+    # 调用通义千问 Chat API
+    print("正在调用通义千问 Chat API（同步）...")
+    try:
+        resp = Generation.call(
+            model="qwen-turbo",
+            messages=messages,
+            result_format="message",
+            temperature=0.7,
+            max_tokens=1000,
+        )
+
+        if resp.status_code == 200:
+            answer = resp.output.choices[0].message.content
+            print("  ✓ 回答完成")
+            return {
+                "answer": answer,
+                "sources": sources,
+            }
+        else:
+            raise HTTPException(
+                status_code=500,
+                detail=f"通义千问 API 调用失败: {resp.message}"
+            )
+
+    except Exception as e:
+        print(f"  ✗ 错误: {e}")
+        raise HTTPException(status_code=500, detail=f"API 调用异常: {str(e)}")

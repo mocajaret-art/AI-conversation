@@ -1,0 +1,42 @@
+﻿services:
+  postgres:
+    image: postgres:15
+    container_name: fusion_rag_db
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: fusion_rag
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build: .
+    container_name: fusion_rag_app
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: fusion_rag
+      DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:-}"
+    volumes:
+      - ./vector_data:/app/vector_data
+      - ./.crewai_storage:/app/.crewai_storage
+      - ./.crewai_creds:/app/.crewai_creds
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
